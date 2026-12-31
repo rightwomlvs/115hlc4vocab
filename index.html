@@ -1,0 +1,785 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>翰林技英 Choice 第四冊｜單字互動練習平台</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="vocab-data.js"></script>
+  <style>
+    body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #f3f4f6; }
+    .fade-in { animation: fadeIn 0.4s ease-in-out; }
+    .btn-hover:active { transform: scale(0.95); }
+    .ipa-font { font-family: 'Lucida Sans Unicode', 'Arial Unicode MS', sans-serif; }
+    .no-select { user-select: none; -webkit-user-select: none; }
+  </style>
+</head>
+<body class="no-select">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    // =====================================================
+    // 資料來源：公開 Google 試算表 + Sheets API（API Key）
+    // =====================================================
+    const SPREADSHEET_ID = "12t8fmbzQq3H9-aUjzhR8fl4RjgWQrelEuYirn1E_aI0";
+    const SHEETS_API_KEY = "AIzaSyDdJq1VjPxf31EuzT8TqWSFhw8ceL1IAMk";
+    const SHEET_NAME = "Database";
+    // 成績/錯題/作答紀錄回傳端點：部署 Code.gs 為 Web App 後填入其網址
+    const GAS_WEB_APP_URL = "https://script.google.com/macros/s/AKfycbx3hyuQ3NEJMVYhyoj5Ga0df2RpPv4hVj78eb6-JnOMBReqIJLyrG8HNyE9RHK7jQb2/exec";
+
+    async function postRecord(payload) {
+      if (!GAS_WEB_APP_URL) throw new Error('尚未設定成績回傳端點 (GAS_WEB_APP_URL)');
+      const res = await fetch(GAS_WEB_APP_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify(payload)
+      });
+      const text = await res.text();
+      let json; try { json = JSON.parse(text); } catch(e) { json = { ok: false, error: text }; }
+      if (!res.ok || !json.ok) throw new Error(json.error || `HTTP ${res.status}`);
+      return json;
+    }
+
+    const RECORD_SHEET_NAME = '作答紀錄';
+
+    async function fetchLeaderboard(unit) {
+      // 直接以 API Key 讀取公開的「作答紀錄」表，前端計算各單元前五名
+      try {
+        const url = `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values/${encodeURIComponent(RECORD_SHEET_NAME)}!A1:F2000?key=${SHEETS_API_KEY}`;
+        const res = await fetch(url);
+        if (!res.ok) return [];
+        const data = await res.json();
+        const rows = data.values || [];
+        if (rows.length < 2) return [];
+        const h = rows[0].map(v => String(v).trim());
+        const iu = h.indexOf('Game Title'), ic = h.indexOf('Class'), ise = h.indexOf('Seat'),
+              isc = h.indexOf('Total Score'), it = h.indexOf('Total Time');
+        if (iu < 0 || ic < 0 || ise < 0 || isc < 0 || it < 0) return [];
+        const best = {};
+        rows.slice(1).forEach(r => {
+          const u = String(r[iu] || '').trim();
+          if (u !== String(unit).trim()) return;
+          const cls = String(r[ic] || '').trim(), seat = String(r[ise] || '').trim();
+          if (!cls || !seat) return;
+          const score = Number(r[isc]) || 0, time = Number(r[it]) || 0;
+          const key = cls + '|' + seat;
+          const cur = best[key];
+          if (!cur || score > cur.score || (score === cur.score && time < cur.time)) {
+            best[key] = { class: cls, seat, score, time };
+          }
+        });
+        return Object.values(best)
+          .sort((a, b) => b.score - a.score || a.time - b.time)
+          .slice(0, 5)
+          .map((e, i) => ({ rank: i + 1, ...e }));
+      } catch (e) { return []; }
+    }
+
+    function formatDuration(sec) {
+      sec = Number(sec) || 0;
+      const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+      if (h > 0) return `${h}時${m}分${s}秒`;
+      if (m > 0) return `${m}分${s}秒`;
+      return `${s}秒`;
+    }
+
+    async function fetchSheetValues(range) {
+      const url = `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values/${SHEET_NAME}!${range}?key=${SHEETS_API_KEY}`;
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`讀取試算表失敗 (HTTP ${res.status})`);
+      const data = await res.json();
+      return data.values || [];
+    }
+
+    // 標準化欄位名稱：剝離標題列的欄位字母前綴，如 "A: unit" -> "unit"（保留原大小寫）
+    function normalizeHeader(h) {
+      if (!h) return '';
+      return h.toString().replace(/^[A-Za-z]+\s*:\s*/, '').trim();
+    }
+
+    const UNIT_LABELS = window.B4_UNIT_LABELS || {};
+    const formatUnitLabel = (u) => UNIT_LABELS[u] || u;
+
+    async function loadUnits() {
+      const rows = window.B4_VOCAB_DATA || [];
+      return [...new Set(rows.map(r => (r.unit ? String(r.unit).trim() : '')).filter(Boolean))];
+    }
+
+    async function loadVocabData(unitName) {
+      const rows = window.B4_VOCAB_DATA || [];
+      return rows
+        .filter(r => String(r.unit || '').trim() === String(unitName).trim())
+        .map(r => ({
+          ...r,
+          chunks: Array.isArray(r.chunks) ? r.chunks : String(r.chunks || '').split('|').map(s => s.trim()).filter(Boolean)
+        }));
+    }
+
+    // 錯題本：改用瀏覽器 localStorage（無伺服器版）
+    const MISTAKES_KEY_PREFIX = 'zhlc4_mistakes_';
+    const SCORES_KEY_PREFIX = 'zhlc4_scores_';
+    const mistakesKey = (cls, seat, unit) => `${MISTAKES_KEY_PREFIX}${cls}_${seat}_${unit || ''}`;
+    const scoresKey = (cls, seat) => `${SCORES_KEY_PREFIX}${cls}_${seat}`;
+    function loadLocalJSON(key, fallback) {
+      try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : fallback; } catch(e) { return fallback; }
+    }
+    function saveLocalJSON(key, value) {
+      try { localStorage.setItem(key, JSON.stringify(value)); } catch(e) {}
+    }
+
+    // UTILS (語音與共用函式)
+    const AudioEngine={ctx:null,muted:!1,init:function(){this.ctx||(this.ctx=new(window.AudioContext||window.webkitAudioContext))},setMuted:function(e){this.muted=e},playTone:function(e){if(!this.muted){this.init();"suspended"===this.ctx.state&&this.ctx.resume();var t=this.ctx.createOscillator(),n=this.ctx.createGain();t.connect(n),n.connect(this.ctx.destination),"correct"===e?(t.type="sine",t.frequency.setValueAtTime(523.25,this.ctx.currentTime),t.frequency.exponentialRampToValueAtTime(1046.5,this.ctx.currentTime+.1),n.gain.setValueAtTime(.3,this.ctx.currentTime),n.gain.exponentialRampToValueAtTime(.01,this.ctx.currentTime+.3)):(t.type="sawtooth",t.frequency.setValueAtTime(150,this.ctx.currentTime),t.frequency.linearRampToValueAtTime(100,this.ctx.currentTime+.2),n.gain.setValueAtTime(.3,this.ctx.currentTime),n.gain.exponentialRampToValueAtTime(.01,this.ctx.currentTime+.3)),t.start(),t.stop(this.ctx.currentTime+.3)}}};
+    const TTS = {
+      speak: function(text, callback) {
+        if (!window.speechSynthesis) { if(callback) callback(); return; }
+        window.speechSynthesis.cancel();
+        setTimeout(() => {
+          let utterance = new SpeechSynthesisUtterance(text);
+          utterance.lang = "en-US"; utterance.rate = 0.85;
+          utterance.onend = function() { if(callback) callback(); };
+          utterance.onerror = function() { if(callback) callback(); };
+          window.speechSynthesis.speak(utterance);
+        }, 50);
+      }
+    };
+    function shuffle(e){let t=e.length,n;const i=[...e];for(;0!=t;)n=Math.floor(Math.random()*t),t--,[i[t],i[n]]=[i[n],i[t]];return i}
+    function formatTime(e){const t=Math.floor(e/60),n=e%60;return`${t}m ${n<10?"0":""}${n}s`}
+    function getPOS(typeStr) {
+      if(!typeStr) return '其他'; const t = typeStr.toString().toLowerCase();
+      if (t.includes('phr') || t.includes('phrase')) return '片語';
+      if (t.includes('n.') || t.includes('noun')) return '名詞';
+      if (t.includes('v.') || t.includes('vi') || t.includes('vt') || t.includes('verb')) return '動詞';
+      if (t.includes('adj') || t.includes('adjective')) return '形容詞';
+      if (t.includes('adv') || t.includes('adverb')) return '副詞';
+      return '其他';
+    }
+    function smartChunk(sentence) {
+      if (!sentence) return [];
+      const tokens = sentence.match(/[A-Za-z0-9]+(?:'[A-Za-z0-9]+)?|[^A-Za-z0-9\s]/g) || [];
+      const words = [];
+      tokens.forEach(tok => {
+        if (/^[^A-Za-z0-9]$/.test(tok)) {
+          if (words.length) words[words.length-1] += tok;
+          else words.push(tok);
+          return;
+        }
+        words.push(tok);
+      });
+      if (words.length <= 7) return words;
+      const target = Math.max(5, Math.min(7, Math.round(words.length / 2.5)));
+      const base = Math.floor(words.length / target);
+      const rem = words.length % target;
+      const chunks = [];
+      let pos = 0;
+      for (let i = 0; i < target; i++) {
+        const len = base + (i < rem ? 1 : 0);
+        chunks.push(words.slice(pos, pos + len).join(' '));
+        pos += len;
+      }
+      return chunks;
+    }
+    function maskSentence(sentence, word) {
+      if (!sentence || !word) return sentence;
+      try {
+        const regex = new RegExp(word, 'gi');
+        if (sentence.match(regex)) return sentence.replace(regex, '_______');
+        const firstWord = word.split(' ')[0];
+        if (firstWord && firstWord.length > 2) {
+           const regex2 = new RegExp(firstWord + "\\w*", 'gi');
+           if (sentence.match(regex2)) return sentence.replace(regex2, '_______');
+        }
+        return sentence;
+      } catch (e) { return sentence; }
+    }
+    function escReg(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+    const IRREG_FORMS = {
+      sell:['sold'], pay:['paid'], run:['ran'], try:['tried'], go:['went','gone'],
+      make:['made'], take:['took','taken'], give:['gave','given'], get:['got','gotten'],
+      come:['came'], become:['became'], do:['did','done'], have:['had','has'], be:['is','are','am','was','were','been'],
+      see:['saw','seen'], find:['found'], hold:['held'], stand:['stood'], draw:['drew','drawn'],
+      shake:['shook','shaken'], bring:['brought'], buy:['bought'], catch:['caught'],
+      feel:['felt'], keep:['kept'], leave:['left'], spend:['spent'], teach:['taught'],
+      tell:['told'], think:['thought'], wear:['wore','worn'], lose:['lost'],
+      meet:['met'], read:['read'], say:['said'], speak:['spoke','spoken'],
+      steal:['stole','stolen'], wake:['woke','woken'], eat:['ate','eaten'],
+      write:['wrote','written'], swim:['swam','swum'], sing:['sang','sung'],
+      break:['broke','broken'], choose:['chose','chosen'], drink:['drank','drunk'],
+      drive:['drove','driven'], fly:['flew','flown'], know:['knew','known'],
+      throw:['threw','thrown'], begin:['began','begun'], grow:['grew','grown'],
+      hide:['hid','hidden'], lie:['lay','lain'], rise:['rose','risen'],
+      sit:['sat'], sleep:['slept'], win:['won'], send:['sent'], build:['built'],
+      cost:['cost'], cut:['cut'], hurt:['hurt'], put:['put'], set:['set'], spread:['spread'], spit:['spat','spit'], bet:['bet'], overcome:['overcame'],
+    };
+    function tokenAlt(w) {
+      const esc = escReg(w);
+      const irr = IRREG_FORMS[w.toLowerCase()] || [];
+      return '(?:' + esc + '|' + irr.map(escReg).join('|') + ')\\w*';
+    }
+    function isFormOf(token, word) {
+      const t = token.toString().toLowerCase().replace(/[^a-z]/g, '');
+      const w = word.toString().toLowerCase().replace(/[^a-z]/g, '');
+      if (!t || !w) return false;
+      if (t === w) return true;
+      if (t.startsWith(w)) return true;
+      let common = 0;
+      const n = Math.min(t.length, w.length);
+      while (common < n && t[common] === w[common]) common++;
+      return common >= Math.min(5, w.length);
+    }
+    function maskForAnswer(sentence, word, placeholder) {
+      if (!sentence || !word) return sentence;
+      const ph = placeholder || '_______';
+      try {
+        const direct = new RegExp(escReg(word), 'gi');
+        if (direct.test(sentence)) return sentence.replace(direct, ph);
+
+        if (word.indexOf('…') > -1 || word.indexOf('...') > -1) {
+          const parts = word.replace(/\.\.\./g, '…').split('…')
+            .map(p => p.trim()).filter(Boolean).map(escReg);
+          if (parts.length > 1) {
+            const re = new RegExp(parts.map(p => '\\b' + p + '\\b').join('.*?'), 'gi');
+            if (re.test(sentence)) return sentence.replace(re, ph);
+          }
+        }
+
+        const words = word.split(/\s+/).filter(Boolean).map(w => escReg(w) + '\\w*');
+        if (words.length > 1) {
+          const re = new RegExp(words.join('\\s+'), 'gi');
+          if (re.test(sentence)) return sentence.replace(re, ph);
+        }
+        const wordsAlt = word.split(/\s+/).filter(Boolean).map(tokenAlt);
+        if (wordsAlt.length > 1) {
+          const re = new RegExp(wordsAlt.join('\\s+'), 'gi');
+          if (re.test(sentence)) return sentence.replace(re, ph);
+        }
+
+        if (words.length === 1) {
+          const re = new RegExp('[A-Za-z]+', 'gi');
+          let hit = false;
+          const out = sentence.replace(re, m => { if (isFormOf(m, word)) { hit = true; return ph; } return m; });
+          if (hit) return out;
+        }
+
+        const fw = word.split(/\s+/)[0];
+        if (fw && fw.length > 2) {
+          const re = new RegExp(escReg(fw) + '\\w*', 'gi');
+          if (re.test(sentence)) return sentence.replace(re, ph);
+        }
+        return sentence;
+      } catch (e) { return sentence; }
+    }
+
+    const { useState, useEffect, useRef } = React;
+
+    function App() {
+      const [view, setView] = useState('unit-select');
+      const [units, setUnits] = useState([]);
+      const [selectedUnit, setSelectedUnit] = useState('');
+      const [db, setDb] = useState([]);
+      const [user, setUser] = useState({ class: '', seat: '' });
+      const [scores, setScores] = useState({});
+      const [currentLevel, setCurrentLevel] = useState(null);
+      const [exportStatus, setExportStatus] = useState(null);
+      const [isMuted, setIsMuted] = useState(false);
+      const [loadError, setLoadError] = useState(null);
+
+      const [allMistakes, setAllMistakes] = useState([]); // 歷史總錯題 IDs
+      const [newMistakes, setNewMistakes] = useState([]); // 本次遊玩新錯題
+      const [mistakeMode, setMistakeMode] = useState(false);
+      const [attemptLog, setAttemptLog] = useState([]); // 累積的逐題作答紀錄
+      const [leaderboard, setLeaderboard] = useState([]);
+      const [lbStatus, setLbStatus] = useState('idle'); // idle | loading | ok | error
+
+      useEffect(() => {
+        loadUnits().then(units => {
+          setUnits(units);
+          if (!units.length) setLoadError('試算表沒有單元資料，請確認試算表已公開且資料表名稱為 Database');
+        }).catch(e => {
+          setLoadError(e.message + '：請確認試算表已設為「知道連結即可檢視」且 API Key 正確');
+        });
+        window.addEventListener('beforeunload', (e) => { e.preventDefault(); e.returnValue=''; });
+      }, []);
+
+      const handleUnitSelect = (unit) => {
+        setSelectedUnit(unit); setView('loading-data'); setLoadError(null);
+        loadVocabData(unit).then(data => {
+          setDb(data);
+          loadLeaderboard(unit);
+          setView('login');
+          if (!data.length) setLoadError(`「${unit}」沒有資料`);
+        }).catch(e => {
+          setLoadError(e.message + '：請確認試算表已設為公開且 API Key 正確');
+          setView('unit-select');
+        });
+      };
+
+      const handleLogin = (c, s) => {
+        setUser({ class: c, seat: s });
+        AudioEngine.init();
+        setAllMistakes(loadLocalJSON(mistakesKey(c, s, selectedUnit), []));
+        setScores(loadLocalJSON(scoresKey(c, s), {}));
+        setView('dashboard');
+      };
+
+      const loadLeaderboard = (unit) => {
+        setLbStatus('loading');
+        fetchLeaderboard(unit || selectedUnit).then(rows => {
+          setLeaderboard(rows);
+          setLbStatus('ok');
+        }).catch(() => setLbStatus('error'));
+      };
+
+      const handleGameFinish = (levelId, score, time, sessionMistakes = [], sessionAttemptLog = [], sessionCorrected = []) => {
+        setScores(prev => {
+          const old = prev[levelId] || { score: 0, time: 0 };
+          if (score > old.score || (score === old.score && time < old.time && time > 0)) {
+            return { ...prev, [levelId]: { score, time } };
+          }
+          if (old.score === 0 && old.time === 0) return { ...prev, [levelId]: { score, time } };
+          return prev;
+        });
+
+        if (sessionMistakes.length > 0 || sessionCorrected.length > 0) {
+           setNewMistakes(prev => Array.from(new Set([...prev, ...sessionMistakes])));
+           setAllMistakes(prev => {
+             const correctedSet = new Set(sessionCorrected.map(String));
+             const merged = Array.from(new Set([
+               ...prev.filter(id => !correctedSet.has(String(id))),
+               ...sessionMistakes
+             ]));
+             if (user.class && user.seat) saveLocalJSON(mistakesKey(user.class, user.seat, selectedUnit), merged);
+             return merged;
+           });
+        }
+        if (sessionAttemptLog.length > 0) {
+           setAttemptLog(prev => [...prev, ...sessionAttemptLog]);
+        }
+        if (user.class && user.seat) saveLocalJSON(scoresKey(user.class, user.seat), scores);
+        setView('dashboard');
+      };
+
+      const wordOf = (id) => {
+        const hit = db.find(x => String(x.id) === String(id));
+        return hit ? hit.word : id;
+      };
+
+      const handleClearMistakes = () => {
+        if (!allMistakes.length) return;
+        if (!confirm(`確定要清空「${selectedUnit}」的 ${allMistakes.length} 個錯題嗎？`)) return;
+        setAllMistakes([]);
+        setNewMistakes([]);
+        if (user.class && user.seat) saveLocalJSON(mistakesKey(user.class, user.seat, selectedUnit), []);
+        if (mistakeMode) setMistakeMode(false);
+      };
+
+      const handleExport = async () => {
+        const totalScore = Object.values(scores).reduce((a, b) => a + b.score, 0);
+        const totalTime = Object.values(scores).reduce((a, b) => a + b.time, 0);
+        const record = {
+          className: user.class, seatNumber: user.seat,
+          totalScore, totalTime, gameTitle: selectedUnit, levelDetails: scores,
+          exportedAt: new Date().toISOString()
+        };
+        saveLocalJSON(`${scoresKey(user.class, user.seat)}_export`, record);
+
+        setExportStatus('sending');
+        const payload = {
+          className: user.class, seatNumber: user.seat,
+          unit: selectedUnit, type: '總成績',
+          totalScore, totalTime,
+          mistakeWords: allMistakes.map(wordOf),
+          levelDetails: scores,
+          attemptLog
+        };
+        try {
+          await postRecord(payload);
+          setNewMistakes([]);
+          setExportStatus(null);
+          alert('✅ 成績、錯題本與作答紀錄已回傳試算表！本機也已備份一份。');
+        } catch (e) {
+          setExportStatus(null);
+          alert('⚠️ 雲端回傳失敗：' + e.message + '\n（成績仍已存於本機瀏覽器，可稍後再按 Save 重試。）');
+        }
+      };
+
+      const levels = [
+        { id: 'L2-A', title: '聽音選字 (純聽力)', cat: '辨識', type: 'audio-only' },
+        { id: 'L2-B', title: '聽音選字 (IPA)', cat: '辨識', type: 'audio-word' },
+        { id: 'L3', title: '聽音選義', cat: '辨識', type: 'audio-def' },
+        { id: 'L4', title: '英中配對', cat: '辨識', type: 'en-ch' },
+        { id: 'L5', title: '中英配對', cat: '辨識', type: 'ch-en' },
+        { id: 'L10', title: '音節與重音', cat: '拼字', type: 'syllable' },
+        { id: 'L6', title: '拼字重組', cat: '拼字', type: 'anagram' },
+        { id: 'L1', title: '聽音拼字 (無提示)', cat: '拼字', type: 'spelling' },
+        { id: 'L7', title: '文意字彙', cat: '語境', type: 'context' },
+        { id: 'L8', title: '翻譯填空', cat: '語境', type: 'cloze' },
+        { id: 'L9', title: '句子重組', cat: '語境', type: 'sentence' },
+        { id: 'L11', title: '詞性辨識 (選擇)', cat: '文法', type: 'pos-select' },
+        { id: 'L12', title: '詞性大風吹 (點選)', cat: '文法', type: 'pos-click' },
+        { id: 'L13', title: '文意詞性 (判斷)', cat: '文法', type: 'pos-context' },
+      ];
+
+      if (view === 'unit-select') return <UnitSelectionScreen units={units} onSelect={handleUnitSelect} loadError={loadError} />;
+      if (view === 'loading-data') return <div className="h-screen flex items-center justify-center font-bold text-gray-500">載入 {selectedUnit} 資料中...</div>;
+
+      const activeDb = mistakeMode ? db.filter(w => allMistakes.includes(w.id)) : db;
+
+      return (
+        <div className="min-h-screen bg-gray-50 text-gray-800 flex flex-col items-center">
+          {view === 'login' && <LoginScreen gameTitle={selectedUnit} onLogin={handleLogin} leaderboard={leaderboard} lbStatus={lbStatus} onRefreshLb={()=>loadLeaderboard(selectedUnit)} />}
+          {view === 'dashboard' && (
+            <Dashboard
+              user={user} scores={scores} levels={levels} gameTitle={selectedUnit}
+              onStart={(l)=>{
+                if(mistakeMode && activeDb.length === 0) {
+                  alert("太棒了！您目前沒有錯題紀錄。");
+                  setMistakeMode(false);
+                  return;
+                }
+                setCurrentLevel(l); setView('game');
+              }}
+              onExport={handleExport} exportStatus={exportStatus}
+              isMuted={isMuted} onToggleMute={()=>setIsMuted(!isMuted)}
+              onBack={()=>setView('unit-select')}
+              mistakeCount={allMistakes.length}
+              mistakeMode={mistakeMode}
+              toggleMistakeMode={()=>setMistakeMode(!mistakeMode)}
+              onClearMistakes={handleClearMistakes}
+            />
+          )}
+          {view === 'game' && (
+            <GameEngine level={currentLevel} db={activeDb} fullDb={db} onFinish={handleGameFinish} isMuted={isMuted} mistakeIds={mistakeMode ? allMistakes : []} />
+          )}
+        </div>
+      );
+    }
+
+    // UI COMPONENTS
+    function UnitSelectionScreen({ units, onSelect, loadError }) {
+      return (<div className="flex flex-col items-center justify-center min-h-screen px-4 fade-in"><div className="bg-white p-8 rounded-2xl shadow-xl w-full max-w-md border-t-4 border-indigo-500"><div className="mb-3 text-center"><a href="https://rightwomlvs.github.io/115hlc4/" className="text-xs font-semibold text-indigo-500 hover:text-indigo-700">← 返回第四冊互動教材首頁</a></div><h1 className="text-2xl font-bold mb-2 text-center text-indigo-700">翰林技英 Choice 第四冊｜單字練習</h1><p className="text-gray-500 text-center mb-6 text-sm">全冊六課 132 個單字片語・14 種題型・錯題特訓</p>
+      {loadError && <div className="bg-red-50 border border-red-200 text-red-600 text-sm p-3 rounded-lg mb-4">{loadError}</div>}
+      {units.length===0 && !loadError ? <div className="text-center py-4 text-gray-400">讀取中...</div>:<div className="grid gap-3">{units.map(u=><button key={u} onClick={()=>onSelect(u)} className="w-full py-4 px-5 bg-gray-50 hover:bg-indigo-50 border-2 border-gray-200 hover:border-indigo-500 rounded-xl text-base font-bold text-gray-700 hover:text-indigo-700 transition flex justify-between items-center group text-left"><span>📚 {formatUnitLabel(u)}</span><span className="text-gray-300 group-hover:text-indigo-500 shrink-0 ml-2">➜</span></button>)}</div>}</div></div>);
+    }
+    function LoginScreen({ onLogin, gameTitle, leaderboard, lbStatus, onRefreshLb }) { const [cls, setCls] = useState(''); const [seat, setSeat] = useState(''); return (<div className="flex flex-col items-center justify-start min-h-screen w-full px-4 py-8"><div className="bg-white p-8 rounded-2xl shadow-xl w-full max-w-sm fade-in border-t-4 border-indigo-500 z-10"><h1 className="text-2xl font-bold mb-2 text-center text-indigo-700">{gameTitle}</h1><p className="text-center text-gray-400 text-sm mb-6">輸入班級座號開始挑戰</p><div className="space-y-4"><input required type="text" value={cls} onChange={e=>setCls(e.target.value)} className="block w-full border border-gray-300 p-3 rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none" placeholder="班級 (如: 801)" /><input required type="number" value={seat} onChange={e=>setSeat(e.target.value)} className="block w-full border border-gray-300 p-3 rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none" placeholder="座號 (如: 05)" /></div><button onClick={()=>cls&&seat&&onLogin(cls,seat)} className="w-full mt-6 bg-indigo-600 text-white py-3 rounded-lg font-bold hover:bg-indigo-700 transition transform active:scale-95 shadow-md">Start</button></div><div className="w-full max-w-sm mt-6"><LeaderboardPanel unit={gameTitle} entries={leaderboard} status={lbStatus} onRefresh={onRefreshLb} cls={cls} seat={seat} /></div></div>); }
+
+    function LeaderboardPanel({ unit, entries, status, onRefresh, cls, seat }) {
+      return (<div className="bg-white rounded-xl border-2 border-amber-200 shadow-sm overflow-hidden">
+        <div className="flex justify-between items-center px-5 py-3 bg-gradient-to-r from-amber-50 to-yellow-50 border-b border-amber-100">
+          <div className="flex items-center gap-2">
+            <span className="text-xl">🏆</span>
+            <span className="font-bold text-amber-800">{unit} 金榜前五名</span>
+            <span className="text-xs text-amber-500 font-normal">(依總分排序，同分比總時數短)</span>
+          </div>
+          <button onClick={onRefresh} className="text-xs px-3 py-1 rounded-lg bg-white border border-amber-200 text-amber-700 hover:bg-amber-50 font-bold">🔄 重新整理</button>
+        </div>
+        {status === 'loading' && <div className="p-5 text-center text-sm text-gray-400">金榜讀取中...</div>}
+        {status === 'error' && <div className="p-5 text-center text-sm text-amber-600">金榜讀取失敗（請確認「作答紀錄」表存在且試算表已公開）</div>}
+        {status === 'ok' && entries.length === 0 && <div className="p-5 text-center text-sm text-gray-400">尚無成績紀錄，完成挑戰後按 Save 即可上榜</div>}
+        {status === 'ok' && entries.length > 0 && (
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="text-left text-gray-500 text-xs border-b border-gray-100">
+                <th className="px-5 py-2 font-bold">名次</th>
+                <th className="px-5 py-2 font-bold">班級</th>
+                <th className="px-5 py-2 font-bold">座號</th>
+                <th className="px-5 py-2 font-bold text-right">總分</th>
+                <th className="px-5 py-2 font-bold text-right">總時數</th>
+              </tr>
+            </thead>
+            <tbody>
+              {entries.map(entry => {
+                const isMe = entry.class === cls && String(entry.seat) === String(seat || '');
+                return (
+                  <tr key={`${entry.class}-${entry.seat}`} className={`border-b border-gray-50 ${isMe ? 'bg-indigo-50' : ''}`}>
+                    <td className="px-5 py-2.5"><span className={`inline-flex items-center justify-center w-6 h-6 rounded-full text-xs font-black ${entry.rank===1?'bg-amber-400 text-white':entry.rank===2?'bg-gray-300 text-white':entry.rank===3?'bg-orange-300 text-white':'bg-gray-100 text-gray-500'}`}>{entry.rank}</span></td>
+                    <td className="px-5 py-2.5 font-bold text-gray-700">{entry.class}{isMe && <span className="ml-1 text-xs text-indigo-500 font-bold">(我)</span>}</td>
+                    <td className="px-5 py-2.5 text-gray-600">{entry.seat}</td>
+                    <td className="px-5 py-2.5 text-right font-black text-amber-700">{entry.score}</td>
+                    <td className="px-5 py-2.5 text-right text-gray-600">{formatDuration(entry.time)}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        )}
+      </div>);
+    }
+
+    function Dashboard({ user, scores, levels, gameTitle, onStart, onExport, exportStatus, isMuted, onToggleMute, onBack, mistakeCount, mistakeMode, toggleMistakeMode, onClearMistakes }) {
+      const totalScore = Object.values(scores).reduce((a,b)=>a+b.score, 0);
+
+      const Section = ({ title, color, catFilter }) => (
+        <div className="mb-6">
+          <h3 className={`text-lg font-bold mb-3 text-${color}-800 border-l-4 border-${color}-500 pl-2`}>{title}</h3>
+          <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
+            {levels.filter(l => l.cat === catFilter).map(l => (
+              <button key={l.id} onClick={() => onStart(l)} className={`relative flex flex-col p-4 rounded-xl border-2 transition text-left btn-hover shadow-sm ${mistakeMode ? 'bg-red-50 hover:bg-red-100 border-red-200' : `bg-${color}-50 hover:bg-${color}-100 border-${color}-200`}`}>
+                <span className="font-bold text-gray-800 text-lg mb-2">{l.title}</span>
+                <div className="mt-auto text-sm text-gray-600 flex justify-between w-full border-t border-gray-200 pt-2">
+                  <span className="font-semibold text-indigo-600">🏆 {scores[l.id]?.score||0}</span>
+                </div>
+              </button>
+            ))}
+          </div>
+        </div>
+      );
+
+      return (
+        <div className="w-full max-w-4xl p-4 fade-in">
+          <header className="bg-white rounded-xl shadow-md p-5 mb-6 flex flex-col md:flex-row justify-between items-center border-b-4 border-indigo-100 sticky top-2 z-30">
+            <div className="mb-4 md:mb-0">
+              <div className="flex items-center gap-2"><button onClick={onBack} className="text-gray-400 hover:text-indigo-600 text-sm">◀ 換單元</button><h2 className="text-2xl font-bold text-gray-800">{gameTitle}</h2></div>
+              <div className="flex gap-4 mt-1 items-center"><span className="bg-gray-100 px-2 py-1 rounded text-sm font-mono text-gray-600">{user.class}-{user.seat}</span><button onClick={onToggleMute} className={`px-2 py-1 rounded text-sm font-bold border ${isMuted?'bg-red-100 text-red-600 border-red-300':'bg-green-100 text-green-600 border-green-300'}`}>{isMuted?'🔇':'🔈'}</button></div>
+            </div>
+            <div className="flex items-center gap-4 bg-gray-50 p-3 rounded-lg border border-gray-100">
+              <div className="flex flex-col items-end pr-4 border-r-2 border-gray-200"><div className="text-xs text-gray-500 font-bold uppercase tracking-wider">Score</div><div className="text-2xl font-black text-indigo-600">{totalScore}</div></div>
+              <button onClick={onExport} disabled={exportStatus==='sending'} className={`px-5 py-3 rounded-lg text-white font-bold shadow-md transition ${exportStatus==='sending'?'bg-gray-400':'bg-green-600 hover:bg-green-700'}`}>{exportStatus==='sending'?'...':'Save'}</button>
+            </div>
+          </header>
+
+          <div className={`mb-6 p-4 rounded-xl border-2 transition-all ${mistakeMode ? 'bg-red-100 border-red-400 shadow-md transform scale-[1.02]' : 'bg-white border-red-100 shadow-sm'}`}>
+            <div className="flex justify-between items-center gap-3 flex-wrap">
+              <div>
+                <div className={`font-bold ${mistakeMode ? 'text-red-700 text-lg' : 'text-gray-700'}`}>🛡️ 專屬錯題特訓</div>
+                <div className={`text-sm ${mistakeMode ? 'text-red-600' : 'text-gray-400'}`}>本單元累積 {mistakeCount} 個不熟悉的單字（存於本機瀏覽器）</div>
+                <div className="text-xs text-gray-400 mt-1">特訓中答對會自動從錯題移除，答對全部錯題即可清零</div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button onClick={toggleMistakeMode} disabled={mistakeCount===0} className={`px-6 py-2 rounded-lg font-bold shadow transition ${mistakeMode ? 'bg-red-600 text-white hover:bg-red-700' : mistakeCount===0 ? 'bg-gray-100 text-gray-400 cursor-not-allowed' : 'bg-gray-100 text-red-500 hover:bg-red-50 border border-red-200'}`}>
+                  {mistakeMode ? '關閉錯題模式' : '啟動特訓 ➜'}
+                </button>
+                <button onClick={onClearMistakes} disabled={mistakeCount===0} className={`px-4 py-2 rounded-lg font-bold text-sm shadow transition ${mistakeCount===0 ? 'bg-gray-50 text-gray-300 cursor-not-allowed' : 'bg-white text-gray-500 hover:text-red-600 hover:bg-red-50 border border-gray-200'}`}>🗑 清空錯題</button>
+              </div>
+            </div>
+          </div>
+
+          <Section title="一、辨識與配對" color="blue" catFilter="辨識" />
+          <Section title="二、進階拼字與分析" color="purple" catFilter="拼字" />
+          <Section title="三、語境應用" color="pink" catFilter="語境" />
+          <Section title="四、文法與詞性" color="orange" catFilter="文法" />
+        </div>
+      );
+    }
+
+    // ==========================================
+    // GAME ENGINE
+    // ==========================================
+    function GameEngine({ level, db, fullDb, onFinish, isMuted, mistakeIds }) {
+      const mistakeIdSet = new Set((mistakeIds || []).map(String));
+      const [qList, setQList] = useState([]);
+      const [idx, setIdx] = useState(0);
+      const [score, setScore] = useState(0);
+      const [startTime] = useState(Date.now());
+      const [timer, setTimer] = useState(0);
+      const [input, setInput] = useState('');
+      const [feedback, setFeedback] = useState(null);
+      const [isProcessing, setIsProcessing] = useState(false);
+      const [currentOptions, setCurrentOptions] = useState([]);
+      const [sylCount, setSylCount] = useState(null);
+      const [stressIdx, setStressIdx] = useState(null);
+      const [scrambleChunks, setScrambleChunks] = useState([]);
+      const [userChunks, setUserChunks] = useState([]);
+      const [anagramBank, setAnagramBank] = useState([]);
+      const [selectedPosItems, setSelectedPosItems] = useState([]);
+
+      const [sessionMistakes, setSessionMistakes] = useState([]);
+      const [sessionCorrected, setSessionCorrected] = useState([]);
+      const [attemptLog, setAttemptLog] = useState([]);
+
+      useEffect(() => {
+        const interval = setInterval(() => { setTimer(Math.floor((Date.now() - startTime) / 1000)); }, 1000);
+        return () => clearInterval(interval);
+      }, [startTime]);
+
+      useEffect(() => {
+        let qs = [];
+        let targetDb = [...db];
+
+        if (['pos-select', 'pos-click', 'pos-context'].includes(level.type)) {
+           targetDb = db.filter(w => {
+               const pos = getPOS(w.type);
+               return ['名詞', '動詞', '形容詞', '副詞'].includes(pos);
+           });
+        }
+
+        if (level.type === 'pos-click') {
+          const types = ['名詞', '動詞', '形容詞'];
+          for(let i=0; i<5; i++) {
+             const target = types[Math.floor(Math.random()*types.length)];
+             const mix = shuffle([...targetDb]).slice(0, 9);
+             qs.push({ target, items: mix });
+          }
+        } else {
+          qs = level.type === 'syllable' ? targetDb.filter(w => ['名詞','動詞','形容詞','副詞'].includes(getPOS(w.type))) : [...targetDb];
+        }
+
+        setQList(shuffle(qs));
+      }, [level, db]);
+
+      useEffect(() => {
+        setInput(''); setFeedback(null); setIsProcessing(false); setSylCount(null); setStressIdx(null); setUserChunks([]); setSelectedPosItems([]);
+        const q = qList[idx];
+        if (!q) return;
+        setAnagramBank([]);
+
+        if (level.type === 'pos-select' || level.type === 'pos-context') {
+           setCurrentOptions(['名詞', '動詞', '形容詞', '副詞']);
+        }
+        else if (['audio-only', 'audio-word', 'audio-def', 'en-ch', 'ch-en', 'context'].includes(level.type)) {
+           let others = fullDb.filter(x => String(x.id) !== String(q.id));
+           if (level.type === 'context') others = others.filter(x => String(x.type) === String(q.type));
+           if (others.length < 3) others = fullDb.filter(x => String(x.id) !== String(q.id));
+           others = shuffle(others).slice(0, 3);
+           setCurrentOptions(shuffle([q, ...others]));
+        }
+
+        if (level.type === 'sentence') setScrambleChunks(shuffle(smartChunk(q.sentence)));
+        if (level.type === 'anagram') setAnagramBank(shuffle(q.word.split('')));
+        if (['audio-only', 'audio-word', 'audio-def', 'syllable', 'spelling'].includes(level.type)) {
+            setTimeout(() => TTS.speak(q.word), 100);
+        }
+      }, [idx, qList, level, fullDb]);
+
+      const handleManualExit = () => {
+        window.speechSynthesis.cancel();
+        onFinish(level.id, score, Math.floor((Date.now() - startTime) / 1000), sessionMistakes, attemptLog, sessionCorrected);
+      };
+
+      const handleNext = () => {
+        if (idx < qList.length - 1) setIdx(prev => prev + 1);
+        else onFinish(level.id, score, Math.floor((Date.now() - startTime) / 1000), sessionMistakes, attemptLog, sessionCorrected);
+      };
+
+      const processResult = (isCorrect, currentQ) => {
+        if (isProcessing) return;
+        setIsProcessing(true);
+        if (currentQ && currentQ.id) {
+          setAttemptLog(prev => [...prev, { id: currentQ.id, word: currentQ.word, correct: isCorrect, at: new Date().toISOString() }]);
+        }
+
+        if (isCorrect) {
+          setFeedback('correct'); setScore(prev => prev + 10); AudioEngine.playTone('correct');
+          if (currentQ && currentQ.id && mistakeIdSet.has(String(currentQ.id)) && !sessionCorrected.includes(currentQ.id)) {
+              setSessionCorrected(prev => [...prev, currentQ.id]);
+          }
+        } else {
+          setFeedback('wrong'); AudioEngine.playTone('wrong');
+          if (currentQ && currentQ.id && !sessionMistakes.includes(currentQ.id)) {
+              setSessionMistakes(prev => [...prev, currentQ.id]);
+          }
+        }
+
+        const sentenceLevels = ['context', 'cloze', 'sentence', 'pos-context'];
+        let textToRead = currentQ.word;
+        if (sentenceLevels.includes(level.type)) {
+           textToRead = currentQ.sentence || currentQ.word;
+        }
+
+        setTimeout(() => {
+           if (!isCorrect && ['context', 'sentence', 'cloze', 'spelling', 'syllable', 'pos-context', 'pos-select'].includes(level.type)) {
+              setFeedback('showAnswer');
+           }
+           TTS.speak(textToRead, () => {
+              setTimeout(handleNext, 1000);
+           });
+        }, 500);
+      };
+
+      const checkAnswer = (val) => {
+        if (isProcessing) return;
+        const q = qList[idx]; let isCorrect = false;
+
+        if (level.type === 'pos-select') isCorrect = val === getPOS(q.type);
+        else if (level.type === 'pos-context') isCorrect = val === getPOS(q.type);
+        else if (level.type === 'pos-click') return;
+        else {
+           switch(level.type) {
+             case 'spelling': case 'cloze': isCorrect = val.trim().toLowerCase() === q.word.toLowerCase(); break;
+             case 'audio-only': case 'audio-word': case 'audio-def': case 'en-ch': case 'ch-en': case 'context': isCorrect = String(val) === String(q.id); break;
+             case 'anagram': isCorrect = val.toLowerCase() === q.word.toLowerCase(); break;
+             case 'sentence':
+                const normalizeString = (str) => str.toLowerCase().replace(/[^a-z0-9]/gi, '');
+                isCorrect = normalizeString(val.join('')) === normalizeString(q.sentence);
+                break;
+             case 'syllable': isCorrect = (String(sylCount) === String(q.syllables) && String(stressIdx) === String(q.stress)); break;
+           }
+        }
+        processResult(isCorrect, q);
+      };
+
+      const checkPosClick = () => {
+         if (isProcessing) return;
+         const q = qList[idx];
+         const correctIds = q.items.filter(i => getPOS(i.type) === q.target).map(i => i.id);
+         const userIds = selectedPosItems;
+         const isMatch = correctIds.length === userIds.length && correctIds.sort().toString() === userIds.sort().toString();
+
+         setIsProcessing(true);
+         setAttemptLog(prev => [...prev, { id: q.id, word: q.target, correct: isMatch, at: new Date().toISOString() }]);
+         if (isMatch) {
+            setFeedback('correct'); setScore(prev => prev + 20); AudioEngine.playTone('correct');
+            const cleared = q.items.filter(i => mistakeIdSet.has(String(i.id))).map(i => i.id);
+            if (cleared.length) setSessionCorrected(prev => Array.from(new Set([...prev, ...cleared])));
+            setTimeout(handleNext, 1000);
+         } else {
+            setFeedback('wrong'); AudioEngine.playTone('wrong');
+            const missedItems = q.items.filter(i => getPOS(i.type) === q.target).map(i => i.id);
+            setSessionMistakes(prev => Array.from(new Set([...prev, ...missedItems])));
+            setTimeout(handleNext, 1500);
+         }
+      };
+
+      if (!qList[idx]) return <div className="p-8 text-center text-gray-500">載入題目中...</div>;
+      const q = qList[idx]; const progress = Math.round(((idx) / qList.length) * 100);
+      const isSentenceLevel = ['context', 'cloze', 'sentence', 'pos-context'].includes(level.type);
+      const renderOptions = (fn) => (<div className="grid grid-cols-2 gap-4">{currentOptions.map(opt=><button key={opt.id||opt} onClick={()=>checkAnswer(opt.id||opt)} disabled={isProcessing} className={`p-4 rounded-xl border-2 transition font-bold text-lg shadow-sm min-h-[80px] flex items-center justify-center ${isProcessing ? 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed' : 'bg-white hover:border-indigo-500 hover:bg-indigo-50 text-gray-700 btn-hover'}`}>{fn?fn(opt):opt}</button>)}</div>);
+
+      const maskedSent = level.type === 'pos-context' ? maskSentence(q.sentence, q.word) : '';
+      const isMaskFailed = level.type === 'pos-context' && !maskedSent.includes('_______');
+      const getDisplayAnswer = () => {
+         if (level.type === 'sentence') return q.sentence;
+         if (level.type.includes('pos')) return getPOS(q.type);
+         return q.answer || q.word;
+      };
+
+      return (
+        <div className="w-full max-w-2xl mx-auto h-screen md:h-auto md:min-h-[600px] flex flex-col bg-white md:my-8 md:rounded-2xl md:shadow-2xl overflow-hidden relative">
+          <div className="bg-gray-100 p-4 flex justify-between items-center border-b z-30">
+            <button onClick={handleManualExit} className="text-gray-500 font-bold hover:text-red-500 px-3">✕ 退出</button>
+            <div className="flex-1 mx-6"><div className="flex justify-between text-xs text-gray-400 mb-1"><span>Progress</span><span>{idx+1} / {qList.length}</span></div><div className="h-2 bg-gray-300 rounded-full overflow-hidden"><div className="h-full bg-indigo-500 transition-all duration-300" style={{width: `${progress}%`}}></div></div></div>
+            <div className="flex gap-4 font-mono text-sm"><div className="text-gray-600">⏱ {formatTime(timer)}</div><div className="text-indigo-600 font-bold">{score} pts</div></div>
+          </div>
+          <div className="flex-1 p-6 flex flex-col justify-center items-center overflow-y-auto relative bg-slate-50">
+            {feedback === 'correct' && !isSentenceLevel && <div className="absolute inset-0 bg-green-100/95 z-20 flex flex-col items-center justify-center fade-in"><div className="text-6xl mb-4 text-green-500">✅</div></div>}
+            {feedback === 'showAnswer' && !isSentenceLevel && <div className="absolute inset-0 bg-red-50/95 z-20 flex flex-col items-center justify-center fade-in"><div className="text-6xl mb-4 text-red-400">📖</div><div className="text-xl font-bold text-red-800 p-4 text-center">Answer: {getDisplayAnswer()}</div></div>}
+            {feedback === 'correct' && isSentenceLevel && <div className="absolute top-0 left-0 right-0 z-20 bg-green-100/80 backdrop-blur-sm p-3 text-center text-green-700 font-bold fade-in pointer-events-none">✅ 答對了！請邊聽邊看句子</div>}
+            {feedback === 'showAnswer' && isSentenceLevel && <div className="absolute top-0 left-0 right-0 z-20 bg-red-50/80 backdrop-blur-sm p-3 text-center font-bold fade-in pointer-events-none"><span className="text-red-500 mr-2">📖 Answer:</span><span className="text-red-800">{getDisplayAnswer()}</span></div>}
+
+            <div className="w-full max-w-lg bg-white p-6 rounded-2xl shadow-sm border border-gray-100">
+              {level.type === 'pos-select' && <div className="text-center"><div className="text-4xl font-bold mb-4 text-indigo-900">{q.word}</div><div className="text-gray-500 mb-8">{q.meaning}</div><div className="text-sm text-gray-400 mb-2">詞性是？</div>{renderOptions()}</div>}
+              {level.type === 'pos-context' && <div className="text-center"><div className="text-xl font-medium mb-4 leading-relaxed bg-gray-50 p-4 rounded">{maskedSent}</div>{isMaskFailed && <div className="text-red-500 text-sm mb-4 font-bold">Target Word: {q.word}</div>}<div className="text-sm text-gray-400 mb-2">空格(或目標單字)應填入？</div>{renderOptions()}</div>}
+              {level.type === 'pos-click' && <div className="text-center"><div className="text-xl font-bold mb-4 text-indigo-800">請找出所有的 <span className="text-pink-600 border-b-4 border-pink-200">{q.target}</span></div><div className="grid grid-cols-3 gap-3 mb-6">{q.items.map(item => { const selected = selectedPosItems.includes(item.id); return (<button key={item.id} disabled={isProcessing} onClick={()=>{ const newSel = selected ? selectedPosItems.filter(i=>i!==item.id) : [...selectedPosItems, item.id]; setSelectedPosItems(newSel); }} className={`p-3 rounded border-2 font-bold transition ${selected ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white border-gray-200 text-gray-700'} ${isProcessing?'opacity-50 cursor-not-allowed':''}`}>{item.word}</button>) })}</div><button onClick={checkPosClick} disabled={isProcessing} className={`w-full py-3 text-white rounded-lg font-bold shadow ${isProcessing?'bg-gray-400 cursor-not-allowed':'bg-green-500 hover:bg-green-600'}`}>確認送出</button></div>}
+              {level.type === 'audio-only' && <div className="text-center"><button onClick={() => !isProcessing && TTS.speak(q.word)} className="mb-8 w-24 h-24 bg-gradient-to-br from-indigo-400 to-indigo-600 text-white rounded-full text-4xl shadow-md">🔊</button>{renderOptions(o=>o.word)}</div>}
+              {level.type === 'audio-word' && <div className="text-center"><div className="text-4xl font-serif text-slate-800 mb-6 ipa-font bg-yellow-50 inline-block px-4 py-2 rounded-lg border border-yellow-200">{q.ipa}</div><button onClick={() => !isProcessing && TTS.speak(q.word)} className="w-16 h-16 bg-indigo-500 text-white rounded-full text-2xl mb-6">🔊</button>{renderOptions(o=>o.word)}</div>}
+              {level.type === 'audio-def' && <div><button onClick={() => !isProcessing && TTS.speak(q.word)} className="mb-6 mx-auto w-16 h-16 bg-indigo-100 rounded-full text-3xl flex items-center justify-center text-indigo-600">🔊</button><div className="grid gap-3">{currentOptions.map(opt=><button key={opt.id} disabled={isProcessing} onClick={()=>checkAnswer(opt.id)} className={`p-4 border-2 rounded-xl text-left font-medium transition ${isProcessing?'bg-gray-100 text-gray-400 cursor-not-allowed':'bg-white hover:bg-indigo-50 text-gray-700 hover:border-indigo-300'}`}>{opt.def}</button>)}</div></div>}
+              {(level.type === 'en-ch' || level.type === 'ch-en') && <div className="text-center"><div className="text-3xl font-bold mb-8 text-indigo-900 py-4 bg-indigo-50 rounded-lg">{level.type==='en-ch'?q.word:q.meaning}</div><div className="grid gap-3">{currentOptions.map(opt=><button key={opt.id} disabled={isProcessing} onClick={()=>checkAnswer(opt.id)} className={`p-4 border-2 rounded-xl font-bold transition ${isProcessing?'bg-gray-100 text-gray-400 cursor-not-allowed':'bg-white hover:bg-indigo-50 text-gray-700 hover:border-indigo-300'}`}>{level.type==='en-ch'?opt.meaning:opt.word}</button>)}</div></div>}
+              {level.type === 'spelling' && <div className="text-center"><button onClick={() => !isProcessing && TTS.speak(q.word)} className="mb-8 w-20 h-20 bg-indigo-100 text-indigo-600 rounded-full text-4xl shadow mx-auto">🔊</button><input type="text" disabled={isProcessing} className="w-full text-center text-4xl border-b-4 border-indigo-300 outline-none focus:border-indigo-600 py-2 bg-transparent font-mono text-gray-700" value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && checkAnswer(input)} autoFocus autoComplete="off" /></div>}
+              {level.type === 'context' && <div className="w-full"><div className="text-lg bg-gray-50 p-6 rounded-xl border-l-4 border-indigo-500 mb-6 leading-relaxed font-medium text-gray-700">{maskForAnswer(q.sentence, q.word)}</div>{renderOptions(o=>o.word)}</div>}
+              {level.type === 'cloze' && <div className="text-center"><div className="mb-6 text-xl font-bold text-gray-700">{q.sentenceTrans}</div><div className="mb-8 text-lg leading-loose">{maskForAnswer(q.sentence, q.word, '___').split('___').map((part,i,arr)=><span key={i}>{part}{i<arr.length-1 && <input type="text" disabled={isProcessing} autoFocus className="border-b-2 border-indigo-500 w-32 text-center outline-none bg-transparent font-bold text-indigo-700" value={input} onChange={e=>setInput(e.target.value)} onKeyDown={e=>e.key==='Enter'&&checkAnswer(input)} />}</span>)}</div><button disabled={isProcessing} onClick={()=>checkAnswer(input)} className={`px-8 py-2 rounded font-bold shadow transition ${isProcessing?'bg-gray-400 text-gray-200 cursor-not-allowed':'bg-indigo-600 text-white hover:bg-indigo-700'}`}>Submit</button></div>}
+              {level.type === 'sentence' && <div><div className="text-center mb-6 font-medium text-lg text-gray-700">{q.sentenceTrans}</div><div className="min-h-[60px] bg-indigo-50 p-4 mb-6 flex flex-wrap gap-2 rounded-xl border-2 border-dashed border-indigo-200 items-center justify-center">{userChunks.map((c,i)=><span key={i} onClick={()=>{ if(isProcessing) return; setUserChunks(prev=>prev.filter((_,x)=>x!==i)); setScrambleChunks(prev=>[...prev,c]);}} className="bg-indigo-600 text-white px-3 py-1.5 rounded-lg cursor-pointer shadow font-medium">{c}</span>)}</div><div className="flex flex-wrap gap-2 justify-center mb-8">{scrambleChunks.map((c,i)=><button key={i} disabled={isProcessing} onClick={()=>{setScrambleChunks(prev=>prev.filter((_,x)=>x!==i)); setUserChunks(prev=>[...prev,c]);}} className={`bg-white border px-3 py-1.5 rounded-lg shadow-sm font-medium ${isProcessing?'opacity-50 cursor-not-allowed':'hover:bg-gray-100 text-gray-700'}`}>{c}</button>)}</div><button onClick={()=>checkAnswer(userChunks)} disabled={scrambleChunks.length>0 || isProcessing} className={`w-full py-3 rounded-lg font-bold text-white transition shadow ${scrambleChunks.length>0 || isProcessing?'bg-gray-300 cursor-not-allowed':'bg-green-600 hover:bg-green-700'}`}>Submit</button></div>}
+              {level.type === 'syllable' && <div className="text-center"><div className="text-gray-600 mb-4 text-sm">聽發音，判斷音節與重音</div><div className="text-3xl font-serif text-slate-700 mb-4 ipa-font tracking-wide">{q.ipa}</div><button onClick={() => !isProcessing && TTS.speak(q.word)} className="mb-6 w-16 h-16 bg-teal-500 text-white rounded-full text-2xl hover:bg-teal-600 shadow-md flex items-center justify-center mx-auto transition">🔊</button><div className="mb-6 bg-gray-50 p-4 rounded-lg"><p className="font-bold text-gray-700 mb-3 text-sm">1. 這個單字有幾個音節？</p><div className="flex justify-center gap-2">{[1,2,3,4,5,6].map(num => <button key={num} disabled={isProcessing} onClick={()=>setSylCount(num)} className={`w-10 h-10 rounded-lg border font-bold transition ${sylCount===num ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-gray-600'} ${isProcessing?'opacity-50 cursor-not-allowed':'hover:bg-gray-200'}`}>{num}</button>)}</div></div><div className="mb-8 bg-gray-50 p-4 rounded-lg"><p className="font-bold text-gray-700 mb-3 text-sm">2. 重音在第幾個音節？</p><div className="flex justify-center gap-2">{[1,2,3,4,5,6].map(num => <button key={num} disabled={isProcessing} onClick={()=>setStressIdx(num)} className={`w-10 h-10 rounded-lg border font-bold transition ${stressIdx===num ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-gray-600'} ${isProcessing?'opacity-50 cursor-not-allowed':'hover:bg-gray-200'}`}>{num}</button>)}</div></div><button onClick={()=>checkAnswer()} disabled={!sylCount || !stressIdx || isProcessing} className={`w-full py-3 rounded-lg font-bold text-white transition ${(!sylCount || !stressIdx || isProcessing) ? 'bg-gray-300' : 'bg-teal-600 hover:bg-teal-700 shadow-lg'}`}>確認答案</button></div>}
+              {level.type === 'anagram' && <div className="text-center"><div className="text-gray-600 mb-4 text-lg font-medium">{q.meaning}</div><div className="flex flex-wrap gap-2 justify-center mb-6 min-h-[50px]">{input.split('').map((c,i)=><span key={i} onClick={()=>{if(!isProcessing){setInput(input.slice(0,i)+input.slice(i+1)); setAnagramBank(prev=>[...prev, c]);}}} className="w-10 h-10 flex items-center justify-center bg-indigo-600 text-white rounded font-bold cursor-pointer shadow">{c}</span>)}</div><div className="flex flex-wrap gap-2 justify-center mb-8">{anagramBank.map((c,i)=><button key={i} disabled={isProcessing} onClick={()=>{if(isProcessing) return; setInput(input+c); setAnagramBank(prev=>prev.filter((_,x)=>x!==i));}} className={`w-10 h-10 bg-white border rounded font-bold ${isProcessing?'opacity-50 cursor-not-allowed':'hover:bg-gray-100'}`}>{c}</button>)}</div><button disabled={isProcessing} onClick={()=>checkAnswer(input)} className={`px-8 py-2 rounded font-bold shadow transition ${isProcessing?'bg-gray-400 text-gray-200 cursor-not-allowed':'bg-indigo-600 text-white hover:bg-indigo-700'}`}>Check</button></div>}
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>
